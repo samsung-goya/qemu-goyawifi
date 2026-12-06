@@ -1,0 +1,23 @@
+# LineageOS 14.1, GPS and the CM11 phone network
+
+## LineageOS 14.1 r7 (jakaco/lineageos-14.1-goyawifi, Android 7.1.2, kernel 3.4.113)
+- Installer needed: `/sbin/busybox` link, a shell `getprop` reading `/etc/__properties__.txt`, by-name links → `/dev/block/mmcblk0pN`, and the stock partition sizes (SYSTEM 1594884096, KERNEL 16 MiB).
+- init reads only `/default.prop` and `/data/local.prop`, not `build.prop`. emufix `bootimg_props` rewrites the boot.img ramdisk's default.prop (block between `# goyawifi emulator begin/end`: `ro.kernel.qemu=0 ro.config.low_ram=true`), comments out `wait /dev/graphics/galcore 15` in init.framework.rc, and appends `selinux=0` to the boot.img header cmdline (the machine passes it on).
+- ro.kernel.qemu=0 + no qemu.gles → hwui off (software). An Android 7.1 libagl (clang, libc++ headers, BGRA patch; `guest/libagl/n/`) goes in as libGLES_android.so.
+- Tearing: gralloc.default (N) double-buffers but the LCD start address never flips, so SurfaceFlinger draws into the visible page. Patch at 0x15ec `11 98 40 00 13 90`, byte +2 → 0x00 (`lsls r0,r0,#1` → `#0`).
+- The ROM's own setup scripts (goya-wifi-setup.sh / goya-bluetooth-setup.sh) need MAC addresses in EFS; emufix writes them and hooks `goya-emu.sh` (goya-input, CPU settings) into the Wi-Fi script.
+- **Wi-Fi scan:** sd8xxx calls `woal_enable_ext_scan(priv, 1)` when it registers with cfg80211; its SCAN_EXT never completes on the model, and every later scan fails -EBUSY. emufix patches `mov r1,#1` → `#0` (pattern `feffffeb0110a0e30500a0e1feffffeb`, byte +4), found with `findhex` (od + awk) in the installer.
+- **Wi-Fi RX:** both Marvell drivers (CM11's and this one) ask for several ports at once with a port bitmap relative to the start port in CMD53 address bits 4-11 (bit 4 always set; wrapping from port 15 to 1 leaves a gap bit). The old decoder read count − 1 from bits 8-11 and handed back too few packets; under load LineageOS's kernel died in skb_over_panic. At most 6 data ports are filled at once. This driver also needs UP_LD raised again while packets wait; CM11's breaks if it is, so the model decides by the firmware image (CM's sd8777_uapsta.bin downloads 439272 bytes).
+- Open: on CM11, Wi-Fi RX can still stop during long downloads (about one run in three in testing: the driver stops reading after a partial aggregated read).
+- ro.hardware = "unknown" on this ROM → the GPS HAL is also installed as gps.unknown.so. Don't run the ROM's own gps.vendor engine as root by hand: it ran `rm` in its working directory (the rootfs).
+- "System isn't responding" dialogs for the first minutes after every boot.
+
+## GPS (all ROMs)
+QEMU machine property `gps` → UART2 records `{0xa7, field, int32 LE}` (fields: 0 lat, 1 lon in 1e-7°, 2 alt cm, 3 speed cm/s, 4 bearing 1/100°, 5 accuracy cm, which ends a fix; resent every second) → `goya-input` creates the uinput device "goyawifi-emulator-gps" (ABS axes with min = max = 0, because 3.4's uinput overflows on max − min) → `gps.pxa988.so` (freestanding legacy GpsInterface HAL, `guest/gps-goya.c`) reports a location once a second plus 8 fake satellites. Verified with a native harness (bionic `__libc_init` entry, linked against the ROM's libc/libhardware) on LineageOS 14.1 and CM11. goyatab: GPS panel + `run --gps`.
+
+## CM11 phone network
+- `rild.libpath=/system/lib/libgoya-ril.so`, `rild.libargs=-s /dev/socket/goya-modem`. (Not a TCP port: the kernel's qtaguid module logs a line for every loopback packet, which floods the serial console.)
+- `goya-input --modem` includes `goya-modem.c`, an AT modem for AOSP's reference RIL: SIM ready, operator "Goya Mobile" (00101), CSQ, CLCC call list, ATD/ATA/ATH/CHLD, SMS via CMGS (`> ` prompt, Ctrl-Z) and incoming `+CMT` PDUs in UCS-2; no data (CGREG not registered). Host controls arrive as UART2 records `{0xa8, length, text}` from the QEMU property `modem` (`call NUMBER`, `sms NUMBER TEXT`, `hangup`, `signal 0-31`, `network on|off`). goyatab: Phone network panel.
+- `libgoya-ril.so` (`guest/goya-ril.c`) sits between rild and libreference-ril: the reference RIL's SIM status is 440 bytes (52-byte applications) → repacked to AOSP's 280; libril's SIM_IO request has an extra leading int → stripped; the call list's AOSP 40-byte RIL_Call → libril's 48 (uusInfo at 40).
+- `libril.so` patches (emufix, by pattern): it writes one char field too many per call into the parcel for the AOSP framework (`99f81010...d9f8`, +10 → NOPs), and its DIAL dispatcher reads one int more than the framework sends (`039b2846...08b9`, +2).
+- Verified: SIM READY, "Goya Mobile" on the lock screen, incoming call screen, quick-reply SMS sent, incoming SMS, outgoing call connected and hung up.

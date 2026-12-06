@@ -1,0 +1,12 @@
+#!/system/bin/sh
+# goyawifi emulator: keep both emulated cores working.  The tablet's
+# "stand-alone hotplug" governor switches CPU1 off whenever load dips, which
+# under emulation halves the speed of boot and app starts and keeps
+# exercising the CPU power-down path.  An idle emulated core costs the PC
+# nothing, so lock CPU1 on and run the cores at full clock.
+echo 1 > /sys/devices/system/cpu/cpu1/online
+echo 1 > /sys/devices/system/cpu/hotplug/lock
+for c in /sys/devices/system/cpu/cpu[01]/cpufreq; do
+  [ -w $c/scaling_governor ] && echo performance > $c/scaling_governor
+done
+echo "goya-perf: cpus $(cat /sys/devices/system/cpu/online), hotplug lock $(cat /sys/devices/system/cpu/hotplug/lock)" > /dev/kmsg

@@ -1,0 +1,498 @@
+#!/bin/sh
+# goyawifi emulator "installer": formats partitions and installs a ROM zip
+# with the zip's own update-binary, like TWRP / CWM would on the tablet.
+# kernel cmdline: goya.do=wipe,efs,zip  goya.zip=<zip file on the microSD>
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+mount -t tmpfs -o size=90% tmpfs /tmp
+exec > /dev/console 2>&1
+echo 4 > /proc/sys/kernel/printk   # errors, oopses and panics only
+# read-only Android property area, so update-binaries' getprop() sees the
+# device name (ro.product.device=goyawifi ...) like under TWRP
+[ -f /etc/__properties__ ] && cp /etc/__properties__ /dev/__properties__ &&
+  chmod 444 /dev/__properties__
+
+say() { echo "[installer] $*"; echo "$*" > /dev/tty0 2>/dev/null; }
+die() { say "ERROR: $*"; sync; sleep 2; poweroff -f; }
+
+DO=; ZIP=
+BOOTANIM=1
+for a in $(cat /proc/cmdline); do
+  case $a in goya.do=*) DO=${a#goya.do=};; goya.zip=*) ZIP=${a#goya.zip=};;
+             goya.bootanim=*) BOOTANIM=${a#goya.bootanim=};; esac
+done
+say "goyawifi installer: $DO"
+# The SoC watchdog stays off: nothing here opens /dev/watchdog.  (Feeding it
+# from a daemon was a liability: a busy host can stall the guest for longer
+# than its maximum timeout while the emulated eMMC flushes /system.)
+
+i=0
+while [ ! -b /dev/mmcblk0p16 ] && [ $i -lt 100 ]; do sleep 0.2; i=$((i+1)); done
+[ -b /dev/mmcblk0p16 ] || die "eMMC partitions not found"
+
+BN=/dev/block/platform/sdhci-pxav3.2/by-name
+mkdir -p $BN
+# Android layout: /dev/block/mmcblk0pN, by-name links pointing there (some
+# installers compare readlink output, e.g. LineageOS 14.1's)
+for d in /sys/class/block/mmcblk0p* /sys/class/block/mmcblk1*; do
+  [ -e "$d" ] || continue
+  ln -sf /dev/${d##*/} /dev/block/${d##*/}
+done
+for d in /sys/class/block/mmcblk0p*; do
+  n=$(sed -n 's/^PARTNAME=//p' $d/uevent)
+  [ -n "$n" ] && ln -sf /dev/block/${d##*/} $BN/$n
+done
+
+# 4 raw little-endian bytes of a number
+le32() {
+  printf "$(printf '\\%03o\\%03o\\%03o\\%03o' $(($1 & 255)) $(($1 >> 8 & 255)) \
+    $(($1 >> 16 & 255)) $(($1 >> 24 & 255)))"
+}
+u32() { od -An -tu4 -j $2 -N 4 $1 | tr -d ' '; }
+
+# Put emulator properties into the default.prop of the boot image on $1
+# (ROMs whose init never reads /system/build.prop).  Lines between the
+# begin/end markers are replaced on every run.
+bootimg_props() {
+  k=$1; shift
+  [ "$(dd if=$k bs=8 count=1 2>/dev/null)" = "ANDROID!" ] || return 1
+  ks=$(u32 $k 8); rs=$(u32 $k 16); ss=$(u32 $k 24); pg=$(u32 $k 36)
+  [ "$ss" = 0 ] && [ "$pg" -ge 2048 ] || return 1
+  ro=$(( pg + (ks + pg - 1) / pg * pg ))
+  rm -rf /tmp/rd /tmp/rd.gz /tmp/rd-new.gz; mkdir /tmp/rd
+  dd if=$k bs=$pg skip=$((ro / pg)) count=$(( (rs + pg - 1) / pg )) of=/tmp/rd.gz 2>/dev/null
+  (cd /tmp/rd && gunzip -c /tmp/rd.gz 2>/dev/null | cpio -id 2>/dev/null)
+  [ -f /tmp/rd/default.prop ] && [ -x /tmp/rd/init ] || return 1
+  awk '/^# goyawifi emulator begin/{skip=1} !skip{print} /^# goyawifi emulator end/{skip=0}' \
+    /tmp/rd/default.prop > /tmp/dp
+  { echo "# goyawifi emulator begin"; for p in "$@"; do echo "$p"; done
+    echo "# goyawifi emulator end"; } >> /tmp/dp
+  cat /tmp/dp > /tmp/rd/default.prop
+  # no GPU: don't wait 15 s for the Vivante device node (galcore.ko is off)
+  [ -f /tmp/rd/init.framework.rc ] &&
+    sed -i 's|^\([[:space:]]*\)wait /dev/graphics/galcore|\1# goyawifi emulator (no GPU): wait /dev/graphics/galcore|' \
+      /tmp/rd/init.framework.rc
+  (cd /tmp/rd && find . | cpio -o -H newc 2>/dev/null | gzip > /tmp/rd-new.gz)
+  nrs=$(stat -c %s /tmp/rd-new.gz)
+  [ "$nrs" -gt 1000 ] && [ $((ro + nrs)) -le $(blockdev --getsize64 $k) ] || return 1
+  dd if=/tmp/rd-new.gz of=$k bs=$pg seek=$((ro / pg)) conv=notrunc 2>/dev/null
+  # clear what is left of a longer old ramdisk
+  [ "$rs" -gt "$nrs" ] && dd if=/dev/zero of=$k bs=1 seek=$((ro + nrs)) \
+    count=$((rs - nrs)) conv=notrunc 2>/dev/null
+  le32 $nrs | dd of=$k bs=1 seek=16 conv=notrunc 2>/dev/null
+  sync
+  rm -rf /tmp/rd /tmp/rd.gz /tmp/rd-new.gz /tmp/dp
+  return 0
+}
+
+# byte offset of the first match of a hex string in a file (empty if none)
+findhex() {
+  od -An -v -tx1 "$1" | tr -d ' \n' | awk -v p="$2" \
+    '{ i = index($0, p); while (i > 0 && i % 2 == 0) { j = index(substr($0, i + 1), p); i = j ? i + j : 0 }
+       if (i > 0) print (i - 1) / 2 }'
+}
+
+# ext4 the way KitKat's kernel (3.4) understands it
+fmt() {   # NAME LABEL [bytes to keep free at the end]
+  dev=$BN/$1
+  size=$(blockdev --getsize64 $dev)
+  [ -n "$3" ] && size=$((size - $3))
+  say "formatting $1 ($((size / 1048576)) MiB) as ext4"
+  MKE2FS_CONFIG=/etc/mke2fs.conf mke2fs -q -F -t ext4 -b 4096 -E nodiscard,lazy_itable_init=1,lazy_journal_init=1 -L $2 $dev $((size / 4096)) || die "mke2fs $1"
+}
+
+for step in $(echo $DO | tr ',' ' '); do
+  case $step in
+    wipe)  fmt USER data 16384; fmt CACHE cache ;;
+    efs)   fmt EFS efs ;;
+    blank)
+      # give every never-formatted data partition an empty ext4 so TWRP and
+      # CyanogenMod can mount it (a new tablet image starts out all zeroes)
+      for pl in EFS:efs CACHE:cache SYSTEM:system USER:data; do
+        p=${pl%%:*}; l=${pl#*:}
+        e=$(dd if=$BN/$p bs=1 skip=1080 count=2 2>/dev/null | od -An -tx1 | tr -d ' ')
+        f=$(dd if=$BN/$p bs=1 skip=1024 count=4 2>/dev/null | od -An -tx1 | tr -d ' ')
+        if [ "$e" = 53ef ] || [ "$f" = 1020f5f2 ]; then
+          say "$p already has a filesystem"
+        elif [ $p = USER ]; then fmt $p $l 16384
+        else fmt $p $l
+        fi
+      done ;;
+    zip)
+      # goya.zip=<file name on the emulated microSD>
+      [ -n "$ZIP" ] || die "no zip given"
+      i=0
+      while [ ! -b /dev/mmcblk1p1 ] && [ $i -lt 50 ]; do sleep 0.2; i=$((i+1)); done
+      mkdir -p /sdcard
+      mount -t vfat -o ro /dev/mmcblk1p1 /sdcard || die "no microSD with the zip"
+      [ -f "/sdcard/$ZIP" ] || die "$ZIP not on the microSD"
+      mkdir -p /tmp/up
+      unzip -o -q "/sdcard/$ZIP" META-INF/com/google/android/update-binary -d /tmp/up || die "not a flashable zip"
+      chmod 755 /tmp/up/META-INF/com/google/android/update-binary
+      mkdir -p /system /data /cache /efs
+      # like recovery: /cache is the CACHE partition with a recovery/ dir
+      # (block-based OTA zips keep their stash there)
+      mount -t ext4 $BN/CACHE /cache 2>/dev/null && mkdir -p /cache/recovery
+      say "installing $ZIP (this takes a few minutes)"
+      ( /tmp/up/META-INF/com/google/android/update-binary 3 3 "/sdcard/$ZIP" 3>&1 < /dev/null
+        echo "goya_rc $?" ) | \
+        while read -r cmd rest; do
+          case $cmd in
+            ui_print) [ -n "$rest" ] && say "  $rest" ;;
+            goya_rc) echo $rest > /tmp/rc ;;
+          esac
+        done
+      rc=$(cat /tmp/rc 2>/dev/null || echo 99)
+      umount /sdcard
+      umount /cache 2>/dev/null
+      [ $rc -eq 0 ] || die "update-binary failed ($rc)"
+      say "zip installed"
+      ;;
+    emufix)
+      # No PowerVR/Vivante GPU in the emulator: make Android render in
+      # software (libGLES_android + framebuffer gralloc) like the SDK emulator
+      mkdir -p /system
+      mount -t ext4 $BN/SYSTEM /system || die "mount system"
+      SDK=$(grep '^ro.build.version.sdk=' /system/build.prop | cut -d= -f2)
+      [ -n "$SDK" ] || SDK=19
+      say "Android API level $SDK"
+      # ROMs with their own init and hardware HALs (LineageOS 14.1 for this
+      # tablet) start their setup from the ramdisk and have no init.d; they
+      # get the emulator helpers through their Wi-Fi setup script instead
+      OWN=0
+      [ -f /system/etc/goya-wifi-setup.sh ] && OWN=1
+      [ $OWN = 1 ] && say "ROM with its own init (helpers via goya-wifi-setup.sh)"
+      for f in /system/lib/hw/gralloc.mrvl.so /system/lib/hw/hwcomposer.mrvl.so \
+               /system/vendor/lib/hw/gralloc.mrvl.so /system/vendor/lib/hw/hwcomposer.mrvl.so; do
+        [ -f $f ] && mv $f $f.emu-disabled && say "disabled ${f##*/}"
+      done
+      # without egl.cfg and vendor GL libraries the EGL loader falls back
+      # to the built-in software renderer (libGLES_android)
+      for f in /system/lib/egl/egl.cfg /system/lib/egl/lib*_MRVL.so \
+               /system/vendor/lib/egl/lib*_MRVL.so /system/lib/egl/lib*_mrvl.so \
+               /system/vendor/lib/egl/lib*_mrvl.so; do
+        [ -f $f ] && mv $f $f.emu-disabled
+      done
+      # Lollipop ROMs for this tablet may ship without the software renderer:
+      # add one built for Android 5.1 (with BGRA configs, which the 3.4
+      # framebuffer uses), matching how the ROM's libutils was compiled
+      if [ "$SDK" -ge 24 ] && [ ! -f /system/lib/egl/libGLES_android.so ]; then
+        # Nougat: built from LineageOS cm-14.1 (libc++ ABI)
+        cp /guest/libGLES_android-n.so /system/lib/egl/libGLES_android.so
+        chmod 644 /system/lib/egl/libGLES_android.so
+        say "EGL: added the Android 7.1 software renderer (libGLES_android)"
+      elif [ "$SDK" -ge 21 ] && [ ! -f /system/lib/egl/libGLES_android.so ]; then
+        if grep -q reservedVectorImpl1 /system/lib/libutils.so; then
+          cp /guest/libGLES_android-lp-vecsym.so /system/lib/egl/libGLES_android.so
+        else
+          cp /guest/libGLES_android-lp-plain.so /system/lib/egl/libGLES_android.so
+        fi
+        chmod 644 /system/lib/egl/libGLES_android.so
+        say "EGL: added the Android 5.1 software renderer (libGLES_android)"
+      fi
+      # The EGL loader (4.4 and 5.1) picks any libGLES_*.so except
+      # libGLES_android.so, so expose the software renderer under another
+      # name (ro.kernel.qemu is 0 below, so it takes this "GPU" path)
+      if [ -f /system/lib/egl/libGLES_android.so ]; then
+        cp -p /system/lib/egl/libGLES_android.so /system/lib/egl/libGLES_emu.so
+        say "EGL: software renderer (libGLES_android as libGLES_emu)"
+      fi
+      # gralloc.default asks the fb driver for 2 pages and then cannot give
+      # SurfaceFlinger the 3 buffers it wants; make it use single-buffer
+      # mode (regular buffers copied to the screen) by not doubling yres.
+      G=/system/lib/hw/gralloc.default.so
+      # known builds (offset:bytes:patch offset:new byte, octal):
+      # CM11, the high5-2goya CM12.1 (yres * 2 -> yres), LineageOS 14.1
+      # ("lsls r0, r0, #1" -> "#0").  Double-buffered, LineageOS 14.1
+      # composes into the page on screen: the panel tears.
+      for at in 0x1084:44f20161369737975300:8:023 \
+                0x110c:44f20161369437945300:8:023 \
+                0x15ec:119840001390:2:000; do
+        o=${at%%:*}; r=${at#*:}; pat=${r%%:*}; r=${r#*:}; po=${r%%:*}; nb=${r#*:}
+        n=$(( ${#pat} / 2 ))
+        if [ -f $G ] && [ "$(dd if=$G bs=1 skip=$((o)) count=$n 2>/dev/null | od -An -tx1 | tr -d ' \n')" = "$pat" ]; then
+          printf "\\$nb" | dd of=$G bs=1 seek=$((o + po)) conv=notrunc 2>/dev/null
+          say "gralloc.default: single-buffer framebuffer"
+        fi
+      done
+      # gralloc.default renders RGBX_8888 (red in the low byte) but the fb
+      # driver stays in RGBA888 and only applies changes at a frame
+      # interrupt a single-buffered Android never enables: red and blue come
+      # out swapped (blue CyanogenMod logo shown orange).  goya-fbfix (run
+      # from init.d as root) switches the driver to BGRA888 and keeps the
+      # LCD's swap bit right.
+      # (ROMs with their own init are built for BGRA and need no fix)
+      if [ $OWN = 0 ] && [ -d /system/etc/init.d ] && [ -f /guest/goya-fbfix ]; then
+        cp /guest/goya-fbfix /system/xbin/goya-fbfix
+        chmod 755 /system/xbin/goya-fbfix
+        cp /guest/05goyafbfix /system/etc/init.d/05goyafbfix
+        if [ "$SDK" -ge 21 ]; then
+          # Lollipop renders the BGRA the kernel reports: only keep the LCD's
+          # red/blue swap bit off
+          sed -i 's| --watch| --reg-only --watch|' /system/etc/init.d/05goyafbfix
+        fi
+        chmod 755 /system/etc/init.d/05goyafbfix
+        say "colour fix installed (goya-fbfix)"
+      fi
+      # both emulated cores on (no CPU1 hotplug), full clock
+      if [ $OWN = 1 ] && [ -f /guest/04goyaperf ]; then
+        cp /guest/04goyaperf /system/etc/goya-perf.sh
+        chmod 755 /system/etc/goya-perf.sh
+        say "CPU tuning installed (both cores on)"
+      elif [ -d /system/etc/init.d ] && [ -f /guest/04goyaperf ]; then
+        cp /guest/04goyaperf /system/etc/init.d/04goyaperf
+        chmod 755 /system/etc/init.d/04goyaperf
+        say "CPU tuning installed (both cores on)"
+      fi
+      # boot animation: same look and speed, a quarter of the frames (each
+      # frame is drawn in software, which costs ~20 s of an emulated boot)
+      f=/system/media/bootanimation.zip
+      if [ -f /guest/goya-bootanim ] && [ -f $f ]; then
+        [ -f $f.emu-original ] || mv $f $f.emu-original
+        if /guest/goya-bootanim $f.emu-original $f 12 2>/tmp/ba.log; then
+          chmod 644 $f
+          say "boot animation: $(cat /tmp/ba.log)"
+        else
+          cp $f.emu-original $f
+        fi
+      fi
+      # Host keyboard: QEMU sends PC keys over UART2; goya-input turns them
+      # into a uinput keyboard so typing works without the on-screen one.
+      if [ $OWN = 1 ] && [ -f /guest/goya-input ]; then
+        mkdir -p /system/xbin
+        cp /guest/goya-input /system/xbin/goya-input
+        chmod 755 /system/xbin/goya-input
+        cp /guest/goya-emu.sh /system/etc/goya-emu.sh
+        chmod 755 /system/etc/goya-emu.sh
+        # start it from the ROM's own early setup script (runs as root)
+        f=/system/etc/goya-wifi-setup.sh
+        if ! grep -q goya-emu.sh $f; then
+          [ -f $f.emu-orig ] || cp $f $f.emu-orig
+          awk '{print} /^set -e$/ && !d {print "# goyawifi emulator helpers (keyboard, sensors, GPS)"; print "[ -f /system/etc/goya-emu.sh ] && /system/bin/sh /system/etc/goya-emu.sh </dev/null >/dev/null 2>&1 &"; d=1}' $f.emu-orig > $f
+          chmod 755 $f
+        fi
+        say "host keyboard bridge installed (goya-input, via goya-emu.sh)"
+      elif [ -d /system/etc/init.d ] && [ -f /guest/goya-input ]; then
+        cp /guest/goya-input /system/xbin/goya-input
+        chmod 755 /system/xbin/goya-input
+        cp /guest/06goyainput /system/etc/init.d/06goyainput
+        chmod 755 /system/etc/init.d/06goyainput
+        say "host keyboard bridge installed (goya-input)"
+      fi
+      # the tablet's sensors HAL wants an "mpu6k_input" device this kernel
+      # never makes; ours reads the accelerometer QEMU feeds through goya-input
+      if [ -f /guest/sensors.mrvl.so ] && [ -d /system/lib/hw ]; then
+        f=/system/lib/hw/sensors.mrvl.so
+        [ -f $f ] && [ ! -f $f.emu-disabled ] && mv $f $f.emu-disabled
+        cp /guest/sensors.mrvl.so $f
+        chmod 644 $f
+        say "emulated accelerometer HAL installed"
+      fi
+      # GPS (every ROM): the SiRF receiver isn't emulated; this HAL reports
+      # the position QEMU sends (goyatab's GPS panel).  Named after
+      # ro.hardware so Android picks it before the ROM's own GPS HAL.
+      if [ -f /guest/gps.pxa988.so ] && [ -d /system/lib/hw ]; then
+        # named after ro.hardware so Android prefers it to the ROM's own:
+        # "pxa988" on CM11/CM12.1, "unknown" on LineageOS 14.1
+        for n in pxa988 unknown; do
+          cp /guest/gps.pxa988.so /system/lib/hw/gps.$n.so
+          chmod 644 /system/lib/hw/gps.$n.so
+        done
+        f=/system/etc/permissions/android.hardware.location.gps.xml
+        if [ ! -f $f ]; then
+          printf '<?xml version="1.0" encoding="utf-8"?>\n<permissions>\n    <feature name="android.hardware.location" />\n    <feature name="android.hardware.location.gps" />\n</permissions>\n' > $f
+          chmod 644 $f
+        fi
+        say "emulated GPS HAL installed"
+      fi
+      # Wi-Fi: CM11 never loads Marvell's driver, lacks the SD8777 firmware,
+      # and its wpa_supplicant was built without any real driver (nl80211).
+      # (ROMs with their own init load the driver themselves.)
+      if [ $OWN = 0 ] && [ -f /guest/wpa_supplicant ] && [ -d /system/etc/init.d ]; then
+        mkdir -p /system/etc/firmware/mrvl
+        cp /guest/sd8777_uapsta.bin /system/etc/firmware/mrvl/
+        chmod 644 /system/etc/firmware/mrvl/sd8777_uapsta.bin
+        f=/system/bin/wpa_supplicant
+        [ -f $f ] && [ ! -f $f.emu-disabled ] && mv $f $f.emu-disabled
+        cp /guest/wpa_supplicant $f
+        chmod 755 $f
+        chown 0:2000 $f 2>/dev/null
+        cp /guest/goya-wlancmd /system/xbin/goya-wlancmd
+        chmod 755 /system/xbin/goya-wlancmd
+        cp /guest/07goyawifi /system/etc/init.d/07goyawifi
+        chmod 755 /system/etc/init.d/07goyawifi
+        # Lollipop ROMs built without a supplicant have libhardware_legacy
+        # with its wpa_ctrl_*/wifi_command stubbed out: use one built with
+        # the supplicant client (LineageOS cm-12.1 source)
+        f=/system/lib/libhardware_legacy.so
+        if [ "$SDK" -ge 21 ] && [ ! -f /system/lib/libwpa_client.so ] &&
+           [ -f /guest/libhardware_legacy-lp.so ] && [ -f $f ]; then
+          [ -f $f.emu-orig ] || mv $f $f.emu-orig
+          cp /guest/libhardware_legacy-lp.so $f
+          chmod 644 $f
+          say "Wi-Fi: libhardware_legacy with the supplicant client"
+        fi
+        # no Wi-Fi Direct: Android then starts the plain wpa_supplicant
+        f=/system/etc/permissions/android.hardware.wifi.direct.xml
+        [ -f $f ] && mv $f $f.emu-disabled
+        say "Wi-Fi installed (sd8xxx driver, firmware, nl80211 wpa_supplicant)"
+      fi
+      # Fake cellular network: CM11 for this tablet is a port of the GT-I8200N
+      # phone ROM and still has the telephony stack, but Marvell's RIL needs
+      # the (absent) modem.  AOSP's reference RIL is in the ROM too: point
+      # rild at it, talking AT commands to goya-input's pretend modem on
+      # /dev/socket/goya-modem (calls, texts, signal; no mobile data)
+      if [ $OWN = 0 ] && [ "$SDK" -lt 21 ] && [ -f /system/lib/libreference-ril.so ] &&
+         [ -f /system/lib/libmarvell-ril.so ]; then
+        grep -v -e '^rild.libpath=' -e '^rild.libargs=' \
+          -e '^# goyawifi emulator: fake GSM' /system/build.prop > /tmp/bp
+        # libgoya-ril.so adapts the reference RIL's structures to Samsung's
+        # libril (SIM status, SIM I/O, call list)
+        cp /guest/libgoya-ril.so /system/lib/libgoya-ril.so
+        chmod 644 /system/lib/libgoya-ril.so
+        # Samsung's libril writes one extra field per call into the parcel
+        # for the (AOSP) framework, which then can't read the call list:
+        # turn that write into NOPs
+        l=/system/lib/libril.so
+        o=$(findhex $l 99f810102046fff706e899f811102046fff702e82046d9f8)
+        if [ -n "$o" ]; then
+          [ -f $l.emu-orig ] || cp -p $l $l.emu-orig
+          printf '\257\363\000\200\000\277\257\363\000\200' |
+            dd of=$l bs=1 seek=$((o + 10)) conv=notrunc 2>/dev/null
+        fi
+        # ... and its DIAL request reads one int more than the framework
+        # sends ("invalid command block"): skip that read
+        o=$(findhex $l 039b284603a90793fbf7baed08b9)
+        if [ -n "$o" ]; then
+          printf '\007\223\000\040\000\277\000\277\000\277' |
+            dd of=$l bs=1 seek=$((o + 2)) conv=notrunc 2>/dev/null
+        fi
+        printf '# goyawifi emulator: fake GSM network (goya-input --modem)\nrild.libpath=/system/lib/libgoya-ril.so\nrild.libargs=-s /dev/socket/goya-modem\n' >> /tmp/bp
+        cat /tmp/bp > /system/build.prop
+        say "fake cellular network (reference RIL + emulated modem)"
+      fi
+      # Bluetooth: the emulated SD8777 has a BT function (/dev/mbtchar0 from
+      # mbt8xxx).  ROMs shipped without a vendor library (CM11) get ours,
+      # which opens that H4 device; ROMs with Marvell's keep theirs.
+      if [ ! -f /system/vendor/lib/libbt-vendor.so ] &&
+         [ ! -f /system/lib/libbt-vendor.so ] &&
+         [ -f /system/lib/libbt-hci.so ] && [ -f /guest/libbt-vendor-goya.so ]; then
+        mkdir -p /system/vendor/lib
+        cp /guest/libbt-vendor-goya.so /system/vendor/lib/libbt-vendor.so
+        chmod 644 /system/vendor/lib/libbt-vendor.so
+        say "Bluetooth: vendor library for /dev/mbtchar0"
+      fi
+      # Audio on Lollipop ROMs that reuse the KitKat Marvell audio HAL:
+      # - audio_policy.conf is in the KitKat format (no rates/masks/formats),
+      #   which the 5.1 AudioPolicyManager rejects -> no speaker at all
+      # - libxml2.so imports ICU 4.8 symbols and the HAL imports libcutils'
+      #   list_* helpers; Lollipop has neither, so the HAL fails to dlopen.
+      #   libicu48.so supplies both and is linked in with goya-elfpatch.
+      if [ "$SDK" -ge 21 ]; then
+        f=/system/etc/audio_policy.conf
+        if [ -f $f ] && ! grep -q sampling_rates $f &&
+           [ -f /guest/audio_policy-lp.conf ]; then
+          [ -f $f.emu-orig ] || cp $f $f.emu-orig
+          cp /guest/audio_policy-lp.conf $f
+          chmod 644 $f
+          say "audio: Lollipop-format audio_policy.conf"
+        fi
+        x=/system/lib/libxml2.so; h=/system/lib/hw/audio.primary.mrvl.so
+        if [ -f $x ] && grep -q ucnv_open_48 $x &&
+           ! grep -q ucnv_open_48 /system/lib/libicuuc.so; then
+          cp /guest/libicu48.so /system/lib/libicu48.so
+          chmod 644 /system/lib/libicu48.so
+          [ -f $x.emu-orig ] || cp $x $x.emu-orig
+          /guest/goya-elfpatch $x rename libicuuc.so libicu48.so
+          if [ -f $h ] && grep -q list_add_tail $h; then
+            [ -f $h.emu-orig ] || cp $h $h.emu-orig
+            /guest/goya-elfpatch $h add libicu48.so
+          fi
+          say "audio: KitKat audio HAL linked against libicu48 compat"
+        fi
+      fi
+      # the Vivante kernel driver waits forever for the (absent) GPU when the
+      # tablet suspends, which ends in a "DPM device timeout" panic: skip it
+      for f in /system/lib/modules/galcore.ko; do
+        [ -f $f ] && mv $f $f.emu-disabled && say "disabled galcore.ko (GPU driver)"
+      done
+      # tell the framework there is no GPU: with ro.kernel.qemu defined and
+      # ro.kernel.qemu.gles=0, hwui reports itself unavailable and apps draw
+      # in software (libGLES_android has no OpenGL ES 2).  It must be 0, not
+      # 1: SystemServer drops the Bluetooth service when it is "1".
+      grep -v -e '^ro.kernel.qemu=' -e '^ro.kernel.qemu.gles=' \
+        -e '^# goyawifi emulator: no GPU' /system/build.prop > /tmp/bp
+      printf '# goyawifi emulator: no GPU, software rendering\nro.kernel.qemu=0\nro.kernel.qemu.gles=0\n' >> /tmp/bp
+      cat /tmp/bp > /system/build.prop
+      say "build.prop: ro.kernel.qemu.gles=0 (software rendering)"
+      # boot animation on (light version above) or off (fastest boot)
+      grep -v '^debug.sf.nobootanimation=' /system/build.prop > /tmp/bp
+      if [ "$BOOTANIM" = 0 ]; then
+        echo 'debug.sf.nobootanimation=1' >> /tmp/bp
+        say "build.prop: boot animation off (fastest boot)"
+      else
+        say "build.prop: boot animation on"
+      fi
+      cat /tmp/bp > /system/build.prop
+      if ! grep -q '^ro.config.low_ram=' /system/build.prop; then
+        printf '# goyawifi emulator: lighter Android\nro.config.low_ram=true\n' >> /system/build.prop
+        say "build.prop: low-RAM mode"
+      fi
+      if [ $OWN = 1 ]; then
+        # Marvell's driver switches on its "extended scan" when it registers
+        # with cfg80211 (woal_enable_ext_scan(priv, 1)); the emulated chip
+        # answers the classic scan command, as with CM11/CM12.1 (where
+        # goya-wlancmd turns it off).  Patch the 1 to 0: no race with the
+        # first scan, and it holds every time Wi-Fi is switched on.
+        m=/system/lib/modules/sd8xxx.ko
+        if [ -f $m ]; then
+          o=$(findhex $m feffffeb0110a0e30500a0e1feffffeb)
+          if [ -n "$o" ]; then
+            [ -f $m.emu-orig ] || cp -p $m $m.emu-orig
+            printf '\000' | dd of=$m bs=1 seek=$((o + 4)) conv=notrunc 2>/dev/null
+            say "Wi-Fi: sd8xxx.ko uses the classic scan command"
+          fi
+        fi
+        # Wi-Fi and Bluetooth addresses, where a real tablet keeps them (the
+        # ROM copies them from EFS and won't load the drivers without them)
+        mkdir -p /efs
+        if mount -t ext4 $BN/EFS /efs 2>/dev/null; then
+          mkdir -p /efs/wifi /efs/bluetooth
+          [ -s /efs/wifi/.mac.info ] || echo 52:54:00:12:34:56 > /efs/wifi/.mac.info
+          [ -s /efs/bluetooth/bt_addr ] || echo 52:54:00:12:34:57 > /efs/bluetooth/bt_addr
+          umount /efs
+          say "EFS: Wi-Fi and Bluetooth addresses"
+        fi
+        # its init reads system properties from the ramdisk's default.prop,
+        # not /system/build.prop: the software-rendering switches go there
+        set -- ro.kernel.qemu=0 ro.config.low_ram=true
+        [ "$BOOTANIM" = 0 ] && set -- "$@" debug.sf.nobootanimation=1
+        if bootimg_props $BN/KERNEL "$@"; then
+          say "boot image: emulator properties in default.prop ($*)"
+        else
+          say "WARNING: could not update the boot image's default.prop"
+        fi
+        # its init supports selinux=0 on the kernel command line, which the
+        # helpers need (uinput, the UART); the boot image header carries it
+        k=$BN/KERNEL
+        if [ "$(dd if=$k bs=8 count=1 2>/dev/null)" = "ANDROID!" ]; then
+          c=$(dd if=$k bs=1 skip=64 count=64 2>/dev/null | tr -d '\000')
+          case " $c " in
+            *" selinux=0 "*) ;;
+            *) n=$(printf '%s' "${c:+$c }selinux=0" | cut -c1-500)
+               printf '%s\000' "$n" | dd of=$k bs=1 seek=64 conv=notrunc 2>/dev/null
+               say "boot image: selinux=0 (needed by the emulator helpers)" ;;
+          esac
+        fi
+      fi
+      sync; umount /system
+      ;;
+  esac
+done
+sync
+say "done - powering off"
+echo "GOYA-INSTALL-OK"
+sleep 1
+poweroff -f

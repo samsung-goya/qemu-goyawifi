@@ -1,0 +1,6 @@
+#!/system/bin/sh
+# goyawifi emulator: host keyboard (QEMU UART2 -> uinput), accelerometer,
+# GPS, and on CM11 the fake GSM modem for the reference RIL
+M=
+[ "$(getprop rild.libargs)" = "-s /dev/socket/goya-modem" ] && M=--modem
+/system/xbin/goya-input --daemon $M 2>&1 | while read l; do echo "goya-input: $l" > /dev/kmsg; done

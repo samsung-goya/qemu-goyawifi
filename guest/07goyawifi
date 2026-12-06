@@ -1,0 +1,22 @@
+#!/system/bin/sh
+# goyawifi emulator: QEMU's Wi-Fi chip is an SD8777; power it, wait for the
+# SDIO card, then load Marvell's driver as wlan0 (CM11 never loads it)
+(
+  insmod /system/lib/modules/mlan.ko 2>/dev/null
+  for r in /sys/class/rfkill/rfkill*; do
+    [ "$(cat $r/name)" = sd8xxx-wlan ] && echo 1 > $r/state
+  done
+  i=0
+  while [ ! -e /sys/bus/sdio/devices/mmc2:0001:1 ] && [ $i -lt 240 ]; do
+    sleep 1; i=$((i+1))
+  done
+  sleep 2
+  insmod /system/lib/modules/sd8xxx.ko drv_mode=1 sta_name=wlan \
+      cfg80211_wext=0xc fw_name=mrvl/sd8777_uapsta.bin
+  rc=$?
+  sleep 1
+  # the emulated chip answers the classic scan command; the driver's
+  # default "extended scan" is turned off (7th scancfg value)
+  /system/xbin/goya-wlancmd wlan0 "MRVL_CMDscancfg 0 0 0 0 0 0" > /dev/null
+  echo "goya-wifi: sd8xxx loaded (rc=$rc), $(ls /sys/class/net | tr '\n' ' ')" > /dev/kmsg
+) &

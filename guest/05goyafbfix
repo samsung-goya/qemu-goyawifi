@@ -1,0 +1,3 @@
+#!/system/bin/sh
+# goyawifi emulator: framebuffer colour order for gralloc.default
+/system/xbin/goya-fbfix /dev/graphics/fb0 --watch 2>&1 | while read l; do echo "goya-fbfix: $l" > /dev/kmsg; done
